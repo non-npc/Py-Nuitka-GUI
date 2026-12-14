@@ -1,503 +1,628 @@
+"""A small, responsive desktop front end for Nuitka."""
+import ast
+import json
 import os
+from pathlib import Path
+import queue
+import shlex
+import signal
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import filedialog, scrolledtext, ttk, messagebox
 import threading
-import queue
-import re
+import time
+import tokenize
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 import webbrowser
-import json
+
+VERSION = "0.2.0"
+MODES = ("Accelerated", "Standalone", "Onefile", "Module")
+# flag, friendly name, type/choices, description
+OPTION_SPECS = [
+    ("--output-filename", "Output filename", str, "Optional name for the compiled result."),
+    ("--jobs", "Parallel jobs", "int", "Positive number of compiler jobs; blank uses Nuitka's default."),
+    ("--lto", "Link time optimization", ("", "auto", "yes", "no"), "Blank uses Nuitka's default."),
+    ("--python-flag", "Python flag", str, "Optional Python runtime flag, for example no_asserts."),
+    ("--python-debug", "Debug Python", bool, "Use a debug Python build."),
+    ("--experimental", "Experimental feature", str, "Advanced: feature name accepted by your Nuitka version."),
+    ("--run", "Run after compilation", bool, "Run the compiled program after a successful build."),
+    ("--debugger", "Run in debugger", bool, "Use with Run after compilation."),
+    ("--trace-execution", "Trace execution", bool, "Enable execution tracing."),
+    ("--profile", "Enable profiling", bool, "Enable profiling in the result."),
+    ("--unstripped", "Keep debug information", bool, "Keep symbols in the result."),
+    ("--static-libpython", "Static Python library", ("", "auto", "yes", "no"), "Blank uses Nuitka's default."),
+    ("--show-memory", "Show memory usage", bool, "Include memory information in the log."),
+    ("--remove-output", "Remove intermediate build files", bool, "Remove the build directory after compilation."),
+    ("--windows-console-mode", "Windows console", ("", "force", "disable", "attach", "hide"), "Blank uses Nuitka's default; disable is suitable for GUI apps."),
+    ("--windows-icon-from-ico", "Windows icon (.ico)", "path", "Optional existing .ico file."),
+    ("--windows-uac-admin", "Request administrator access", bool, "Request elevation when the compiled program starts."),
+    ("--windows-uac-uiaccess", "Request UI access", bool, "Requires appropriate Windows signing and installation."),
+]
+
+
+class ValidationError(ValueError):
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
+
+
+def validate_options(options):
+    result = {}
+    for flag, _, kind, _ in OPTION_SPECS:
+        value = options.get(flag, False if kind is bool else "")
+        if kind is bool:
+            if type(value) is not bool:
+                raise ValidationError(flag, "Expected a checkbox value for " + flag)
+        else:
+            if not isinstance(value, str):
+                raise ValidationError(flag, "Expected text for " + flag)
+            value = value.strip()
+            if isinstance(kind, tuple) and value not in kind:
+                raise ValidationError(flag, "Choose a listed value for " + flag)
+            if kind == "int" and value and (not value.isdecimal() or int(value) < 1):
+                raise ValidationError(flag, "Parallel jobs must be a positive whole number.")
+        result[flag] = value
+    return result
+
+
+def normalize_settings(data):
+    """Validate the complete document before changing any widgets; migrate v0.1."""
+    if not isinstance(data, dict):
+        raise ValueError("Settings must be a JSON object.")
+    if data.get("schema_version", 1) not in (1, 2):
+        raise ValueError("Unsupported settings schema version.")
+    for key in ("file_path", "output_dir"):
+        if not isinstance(data.get(key, ""), str):
+            raise ValueError(key + " must contain text.")
+    options = data.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("Options must be a JSON object.")
+    mode = data.get("build_mode")
+    if mode is None:
+        module = options.get("--module", False)
+        standalone = options.get("--standalone", False)
+        onefile = options.get("--onefile", False)
+        if any(type(v) is not bool for v in (module, standalone, onefile)):
+            raise ValueError("Legacy build modes must be checkbox values.")
+        if module and (standalone or onefile):
+            raise ValueError("Module mode cannot be combined with standalone or onefile.")
+        mode = "Module" if module else "Onefile" if onefile else "Standalone" if standalone else "Accelerated"
+    if mode not in MODES:
+        raise ValueError("Unknown build mode.")
+    # Old versions represented static-libpython as a checkbox.
+    options = dict(options)
+    if type(options.get("--static-libpython")) is bool:
+        options["--static-libpython"] = "yes" if options["--static-libpython"] else ""
+    return {"schema_version": 2, "file_path": data.get("file_path", ""),
+            "output_dir": data.get("output_dir", ""), "build_mode": mode,
+            "options": validate_options(options)}
+
+
+def uses_tkinter(source):
+    """Inspect reachable local imports without importing or running project code.
+
+    Dynamic imports and arbitrary installed dependency internals are left to Nuitka.
+    """
+    source = Path(source).resolve()
+    project_root = source.parent
+    while (project_root / "__init__.py").is_file():
+        project_root = project_root.parent
+    roots = (source.parent, project_root)
+    pending, visited = [source], set()
+    tk_modules = {"tkinter", "Tkinter", "_tkinter", "customtkinter", "ttkbootstrap", "turtle"}
+
+    def enqueue(module):
+        parts = module.split(".")
+        if not module or any(not part.isidentifier() for part in parts):
+            return
+        for root in roots:
+            # Include package initializers: importing pkg.child also runs pkg.
+            for index in range(1, len(parts) + 1):
+                base = root.joinpath(*parts[:index])
+                initializer = base / "__init__.py"
+                if initializer.is_file():
+                    pending.append(initializer)
+                elif index < len(parts):
+                    # Namespace packages can contain local modules too.
+                    if not base.is_dir():
+                        break
+                else:
+                    module_file = base.with_suffix(".py")
+                    if module_file.is_file():
+                        pending.append(module_file)
+
+    while pending:
+        path = pending.pop().resolve()
+        if path in visited:
+            continue
+        visited.add(path)
+        try:
+            with tokenize.open(path) as handle:
+                tree = ast.parse(handle.read(), filename=str(path))
+        except (OSError, UnicodeError, SyntaxError):
+            # Do not mask Nuitka's own source/encoding diagnostics.
+            continue
+        try:
+            package = path.parent.relative_to(project_root).parts
+        except ValueError:
+            package = ()  # A local module may be a symlink outside the project.
+        for node in ast.walk(tree):
+            modules = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    if node.level > len(package):
+                        continue
+                    prefix = package[:len(package) - node.level + 1]
+                    module = ".".join((*prefix, *([node.module] if node.module else [])))
+                else:
+                    module = node.module or ""
+                modules = [module] + [".".join(filter(None, (module, alias.name)))
+                                      for alias in node.names if alias.name != "*"]
+            for module in modules:
+                if module.split(".")[0] in tk_modules:
+                    return True
+                enqueue(module)
+    return False
+
+
+def build_command(settings, executable=None):
+    settings = normalize_settings(settings)
+    source = Path(settings["file_path"]).expanduser()
+    if not settings["file_path"].strip() or source.suffix.lower() != ".py" or not source.is_file():
+        raise ValidationError("file_path", "Choose an existing Python (.py) source file.")
+    source = source.resolve()
+    output = Path(settings["output_dir"]).expanduser() if settings["output_dir"].strip() else source.parent / "output"
+    output = output.resolve()
+    ancestor = output
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    if not ancestor.is_dir() or (output.exists() and not output.is_dir()):
+        raise ValidationError("output_dir", "Output must be a directory, or a new folder inside a directory.")
+    options = settings["options"]
+    icon = options["--windows-icon-from-ico"]
+    if icon:
+        icon_path = Path(icon).expanduser()
+        if icon_path.suffix.lower() != ".ico" or not icon_path.is_file():
+            raise ValidationError("--windows-icon-from-ico", "Choose an existing .ico file.")
+        options["--windows-icon-from-ico"] = str(icon_path.resolve())
+    if options["--debugger"] and not options["--run"]:
+        raise ValidationError("--debugger", "Enable Run after compilation to use the debugger.")
+    if settings["build_mode"] == "Module" and options["--run"]:
+        raise ValidationError("--run", "Run after compilation is unavailable for extension modules.")
+    filename = options["--output-filename"]
+    if filename and ("/" in filename or "\\" in filename or filename in (".", "..")):
+        raise ValidationError("--output-filename", "Enter a filename without directories.")
+    command = [executable or sys.executable, "-m", "nuitka"]
+    mode = settings["build_mode"]
+    if mode != "Accelerated":
+        command.append("--" + mode.lower())
+    for flag, value in options.items():
+        if value is True:
+            command.append(flag)
+        elif isinstance(value, str) and value:
+            command.append(flag + "=" + value)
+    if uses_tkinter(source):
+        command.append("--enable-plugin=tk-inter")
+    command.extend(["--output-dir=" + str(output), str(source)])
+    return command, output
+
+
+def format_command(command, windows=None):
+    """Windows preview targets cmd.exe; execution always uses an argument list."""
+    if (windows if windows is not None else os.name == "nt"):
+        return subprocess.list2cmdline(command)
+    return shlex.join(command)
+
 
 class ScrollableLabelFrame(ttk.LabelFrame):
-    def __init__(self, container, *args, **kwargs):
-        super().__init__(container, *args, **kwargs)
-        self.canvas = tk.Canvas(self)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.scrollable_frame = ttk.Frame(self.canvas)
-
-        self.scrollable_frame.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        )
-
-        self.canvas_frame = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
-
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.canvas = tk.Canvas(self, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
+        self.scrollable_frame = ttk.Frame(self.canvas, padding=10)
+        self.window = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        self.scrollable_frame.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self.resize)
+        self.bind_all("<MouseWheel>", self.wheel, add="+")
+        self.bind_all("<Button-4>", self.wheel, add="+")
+        self.bind_all("<Button-5>", self.wheel, add="+")
 
-        self.canvas.bind('<Configure>', self.set_canvas_width)
+    def resize(self, event):
+        self.canvas.itemconfigure(self.window, width=event.width)
+        def wrap_labels(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, ttk.Label):
+                    child.configure(wraplength=max(160, event.width - 50))
+                elif isinstance(child, ttk.Frame):
+                    wrap_labels(child)
+        wrap_labels(self.scrollable_frame)
 
-    def set_canvas_width(self, event):
-        canvas_width = event.width
-        self.canvas.itemconfig(self.canvas_frame, width=canvas_width)
+    def wheel(self, event):
+        widget = event.widget
+        while widget is not None:
+            if widget == self:
+                delta = -1 if getattr(event, "num", None) == 4 else 1 if getattr(event, "num", None) == 5 else -int(event.delta / 120) if abs(event.delta) >= 120 else -1 if event.delta > 0 else 1
+                self.canvas.yview_scroll(delta, "units")
+                return "break"
+            widget = getattr(widget, "master", None)
 
-    def update_scrollregion(self):
-        self.canvas.update_idletasks()
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
 class NuitkaGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Py Nuitka GUI v0.1")
-
-        # Create menu bar
-        self.create_menu_bar()
-
-        # Center the window on the screen
-        self.center_window()
-
-        # Main frame
-        self.main_frame = ttk.Frame(root)
-        self.main_frame.pack(fill=tk.BOTH, expand=True)
-
-        # Scrollable frame for options and inputs
-        self.scrollable_frame = ScrollableLabelFrame(self.main_frame, text="Options")
-        self.scrollable_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # Nuitka Options
-        self.options = {}
-        self.create_options()
-
-        # Horizontal separator
-        self.separator = ttk.Separator(self.main_frame, orient='horizontal')
-        self.separator.pack(fill=tk.X, padx=10, pady=10)
-
-        # Compile button
-        self.compile_button = ttk.Button(self.main_frame, text="Compile", command=self.confirm_compilation)
-        self.compile_button.pack(pady=(0, 5))
-
-        # Display Commands button
-        self.display_commands_button = ttk.Button(self.main_frame, text="Display Commands", command=self.display_commands)
-        self.display_commands_button.pack(pady=(0, 5))
-
-        # Progress bar
-        self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(self.main_frame, variable=self.progress_var, maximum=100)
-        self.progress_bar.pack(fill=tk.X, padx=10, pady=(0, 10))
-
-        # Compiler Output Frame
-        self.output_frame = ttk.LabelFrame(self.main_frame, text="Compiler Output:")
-        self.output_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        self.output_text = scrolledtext.ScrolledText(self.output_frame, wrap=tk.WORD, height=10)
-        self.output_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-
-        # Queue for thread-safe communication
+        root.title("Py Nuitka GUI v" + VERSION)
+        root.geometry("600x650")
+        root.minsize(600, 600)
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.queue = queue.Queue()
-
-        # Start the queue processor
-        self.root.after(100, self.process_queue)
-
-        # Progress tracking variables
-        self.total_steps = 20
-        self.current_step = 0
-        self.compilation_finished = False
-        
-        # Compile the regex pattern once for efficiency
-        self.nuitka_pattern = re.compile(r'Nuitka.*:')
-
-    def create_menu_bar(self):
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
-
-        # File menu
-        file_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="File", menu=file_menu)
-        file_menu.add_command(label="Save Settings", command=self.save_settings)
-        file_menu.add_command(label="Load Settings", command=self.load_settings)
-        file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.root.quit)
-
-        # Help menu
-        help_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="Help", menu=help_menu)
-        help_menu.add_command(label="Help", command=self.show_help)
-        help_menu.add_command(label="About", command=self.show_about)
-
-    def save_settings(self):
-        default_filename = 'project-settings.json'
-        file_path = filedialog.asksaveasfilename(
-            defaultextension=".json",
-            filetypes=[("JSON files", "*.json")],
-            initialfile=default_filename
-        )
-        if file_path:
-            settings = {
-                "file_path": self.file_path_entry.get(),
-                "output_dir": self.output_dir_entry.get(),
-                "options": {opt: var.get() for opt, var in self.options.items()}
-            }
-            with open(file_path, 'w') as f:
-                json.dump(settings, f, indent=4)
-            messagebox.showinfo("Save Settings", "Settings saved successfully!")
-
-    def load_settings(self):
-        default_filename = 'project-settings.json'
-        file_path = filedialog.askopenfilename(
-            filetypes=[("JSON files", "*.json")],
-            initialfile=default_filename
-        )
-        if file_path:
-            with open(file_path, 'r') as f:
-                settings = json.load(f)
-            
-            self.file_path_entry.delete(0, tk.END)
-            self.file_path_entry.insert(0, settings.get("file_path", ""))
-            
-            self.output_dir_entry.delete(0, tk.END)
-            self.output_dir_entry.insert(0, settings.get("output_dir", ""))
-            
-            for opt, value in settings.get("options", {}).items():
-                if opt in self.options:
-                    if isinstance(self.options[opt], tk.BooleanVar):
-                        self.options[opt].set(value)
-                    elif isinstance(self.options[opt], tk.StringVar):
-                        self.options[opt].set(value)
-            
-            messagebox.showinfo("Load Settings", "Settings loaded successfully!")
-
-    def show_help(self):
-        help_window = tk.Toplevel(self.root)
-        help_window.title("Help")
-        help_window.geometry("500x300")
-        
-        help_text = """Help:
-
-1. Select a Python file to compile using the 'Browse' button next to 'Python file'.
-2. Choose an output directory for the compiled files.
-3. Set the desired Nuitka options using the checkboxes and input fields.
-4. Click 'Compile' to start the compilation process.
-5. The progress bar will show the compilation progress.
-6. You can save your current settings using File -> Save Settings.
-7. Load previously saved settings using File -> Load Settings.
-
-For more detailed information about Nuitka options, please refer to the official Nuitka documentation.
-        """
-        
-        text_widget = scrolledtext.ScrolledText(help_window, wrap=tk.WORD, width=60, height=20)
-        text_widget.pack(expand=True, fill='both', padx=10, pady=10)
-        text_widget.insert(tk.END, help_text)
-        text_widget.config(state=tk.DISABLED)
-
-    def show_about(self):
-        about_window = tk.Toplevel(self.root)
-        about_window.title("About")
-        about_window.geometry("300x150")
-        about_window.resizable(False, False)  # Make the window non-resizable
-
-        about_frame = ttk.Frame(about_window, padding="10")
-        about_frame.pack(fill=tk.BOTH, expand=True)
-
-        about_text = """Py Nuitka GUI
-Version: 0.1
-
-Created by: non-npc"""
-
-        label = ttk.Label(about_frame, text=about_text, justify=tk.CENTER)
-        label.pack(pady=(0, 10))
-
-        def open_url():
-            webbrowser.open("https://github.com/non-npc/")
-
-        link_button = ttk.Button(about_frame, text="https://github.com/non-npc/", 
-                                 command=open_url, style="Link.TButton")
-        link_button.pack()
-
-        # Create a style for the link button
-        style = ttk.Style()
-        style.configure("Link.TButton", foreground="blue", borderwidth=0)
-        style.map("Link.TButton", foreground=[('hover', 'darkblue')])
-
-    def create_options(self):
-        frame = self.scrollable_frame.scrollable_frame
-
-        # Add header for Python File & Output Directory
-        header = ttk.Label(frame, text="Source File & Output Directory", font=("TkDefaultFont", 12, "bold"))
-        header.grid(row=0, column=0, columnspan=3, sticky="w", padx=5, pady=10)
-
-        # Path to Python file
-        self.file_path_label = ttk.Label(frame, text="Source (.py) file:")
-        self.file_path_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(5, 0))
-        self.file_path_entry = ttk.Entry(frame, width=50)
-        self.file_path_entry.grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 5), sticky="ew")
-        self.browse_button = ttk.Button(frame, text="Browse", command=self.browse_file)
-        self.browse_button.grid(row=2, column=2, padx=10, pady=(0, 5))
-
-        # Output Directory
-        self.output_dir_label = ttk.Label(frame, text="Output directory:")
-        self.output_dir_label.grid(row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(5, 0))
-        self.output_dir_entry = ttk.Entry(frame, width=50)
-        self.output_dir_entry.grid(row=4, column=0, columnspan=2, padx=10, pady=(0, 5), sticky="ew")
-        self.browse_output_button = ttk.Button(frame, text="Browse", command=self.browse_output_dir)
-        self.browse_output_button.grid(row=4, column=2, padx=10, pady=(0, 5))
-
-        options_data = [
-            ("General Options", [
-                ("--show-memory", "bool", "Output memory information"),
-                ("--remove-output", "bool", "Remove output directory before compilation"),
-                ("--enable-plugin=tk-inter", "bool", "Enable Tkinter plugin (recommended for Tkinter applications)"),
-            ]),
-            ("Basic Options", [
-                ("--output-filename", "str", "Specify output filename"),
-                ("--module", "bool", "Create an extension module"),
-                ("--standalone", "bool", "Create a standalone executable"),
-                ("--onefile", "bool", "Create a onefile executable"),
-            ]),
-            ("Control Options", [
-                ("--jobs", "int", "Specify number of parallel jobs"),
-                ("--lto", "str", "Use link time optimizations (off/auto/full)"),
-                ("--python-flag", "str", "Python flags to use"),
-                ("--python-debug", "bool", "Use debug version of Python"),
-                ("--experimental", "str", "Use experimental features"),
-            ]),
-            ("Optimization Options", [
-                ("--run", "bool", "Run immediately"),
-                ("--debugger", "bool", "Run in debugger"),
-                ("--trace-execution", "bool", "Trace execution"),
-                ("--profile", "bool", "Profile execution"),
-                ("--unstripped", "bool", "Keep debug info in result"),
-                ("--static-libpython", "bool", "Use static link library for Python"),
-            ]),
-            ("Windows Specific", [
-                ("--windows-console-mode", "str", "Set console mode (disable/attach/force)"),
-                ("--windows-icon-from-ico", "path", "Use this icon file"),
-                ("--windows-uac-admin", "bool", "Request Windows User Account Control elevation"),
-                ("--windows-uac-uiaccess", "bool", "Request Windows User Account Control UI Access"),
-            ]),
-        ]
-
-        row = 5  # Start after the file path and output directory inputs
-        for category, options in options_data:
-            # Add category heading
-            heading = ttk.Label(frame, text=category, font=("TkDefaultFont", 12, "bold"))
-            heading.grid(row=row, column=0, columnspan=3, sticky="w", padx=5, pady=10)
+        self.cancel_event = threading.Event()
+        self.running = False
+        self.closing = False
+        self.started = 0
+        self.completed_output = None
+        self.widgets = {}
+        self.errors = {}
+        self.options = {}
+        self.file_path = tk.StringVar()
+        self.output_dir = tk.StringVar()
+        self.build_mode = tk.StringVar(value="Standalone")
+        self.status = tk.StringVar(value="Ready")
+        self.elapsed = tk.StringVar(value="Elapsed: 00:00")
+        self.auto_scroll = tk.BooleanVar(value=True)
+        self.advanced = tk.BooleanVar(value=False)
+        self.create_menu()
+        main = ttk.Frame(root, padding=8)
+        main.pack(fill="both", expand=True)
+        project = ttk.LabelFrame(main, text="Project", padding=6)
+        project.pack(fill="x")
+        project.columnconfigure(1, weight=1)
+        self.path_row(project, 0, "Python source", "file_path", self.file_path, self.browse_file)
+        self.path_row(project, 2, "Output folder", "output_dir", self.output_dir, self.browse_output)
+        ttk.Label(project, text="Blank: output folder beside the source.", wraplength=350).grid(row=4, column=1, sticky="w")
+        ttk.Label(project, text="Build mode").grid(row=5, column=0, sticky="w", padx=(0, 10), pady=6)
+        ttk.Combobox(project, textvariable=self.build_mode, values=MODES, state="readonly").grid(row=5, column=1, sticky="ew", pady=6)
+        ttk.Label(project, text="Standalone: distributable folder · Onefile: single executable · Module: Python extension", wraplength=540).grid(row=6, column=0, columnspan=3, sticky="w")
+        actions = ttk.Frame(main)
+        actions.pack(fill="x", pady=6)
+        self.compile_button = ttk.Button(actions, text="Compile", command=self.confirm_compilation)
+        self.compile_button.pack(side="left")
+        self.cancel_button = ttk.Button(actions, text="Cancel", command=self.cancel, state="disabled")
+        self.cancel_button.pack(side="left", padx=6)
+        ttk.Button(actions, text="Preview Command", command=self.display_commands).pack(side="left")
+        self.open_button = ttk.Button(actions, text="Open Output Folder", command=self.open_output, state="disabled")
+        self.open_button.pack(side="right")
+        status_row = ttk.Frame(main)
+        status_row.pack(fill="x")
+        ttk.Label(status_row, textvariable=self.status, width=1, anchor="w").pack(side="left", fill="x", expand=True)
+        ttk.Label(status_row, textvariable=self.elapsed).pack(side="right")
+        self.progress = ttk.Progressbar(main, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(4, 8))
+        panes = ttk.Panedwindow(main, orient="vertical")
+        panes.pack(fill="both", expand=True)
+        configuration = ttk.Frame(panes)
+        panes.add(configuration, weight=1)
+        ttk.Checkbutton(configuration, text="Show advanced options", variable=self.advanced, command=self.toggle_advanced).pack(anchor="w")
+        self.option_frame = ScrollableLabelFrame(configuration, text="Build options")
+        self.option_frame.pack(fill="both", expand=True)
+        frame = self.option_frame.scrollable_frame
+        frame.columnconfigure(0, weight=1)
+        self.advanced_rows = []
+        row = 0
+        for index, (flag, label, kind, description) in enumerate(OPTION_SPECS):
+            var = tk.BooleanVar(value=False) if kind is bool else tk.StringVar()
+            self.options[flag] = var
+            group = ttk.Frame(frame)
+            group.columnconfigure(0, weight=1)
+            group.grid(row=row, column=0, sticky="ew", pady=4)
+            if index > 0:
+                self.advanced_rows.append(group)
+            if kind is bool:
+                widget = ttk.Checkbutton(group, text=label, variable=var)
+                widget.grid(row=0, column=0, sticky="w")
+            else:
+                ttk.Label(group, text=label).grid(row=0, column=0, sticky="w")
+                widget = ttk.Combobox(group, textvariable=var, values=kind, state="readonly") if isinstance(kind, tuple) else ttk.Entry(group, textvariable=var)
+                widget.grid(row=1, column=0, sticky="ew")
+                if kind == "path":
+                    ttk.Button(group, text="Browse…", command=self.browse_icon).grid(row=1, column=1, padx=6)
+            self.widgets[flag] = widget
+            ttk.Label(group, text=description, wraplength=560, foreground="#555555").grid(row=2, column=0, columnspan=2, sticky="w")
+            error = ttk.Label(group, foreground="#ad2020", wraplength=560)
+            error.grid(row=3, column=0, sticky="w")
+            error.grid_remove()
+            self.errors[flag] = error
             row += 1
+        self.toggle_advanced()
+        logs = ttk.LabelFrame(panes, text="Build log", padding=6)
+        panes.add(logs, weight=2)
+        toolbar = ttk.Frame(logs)
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="Copy Log", command=self.copy_log).pack(side="left")
+        ttk.Button(toolbar, text="Save Log…", command=self.save_log).pack(side="left", padx=6)
+        ttk.Checkbutton(toolbar, text="Auto-scroll", variable=self.auto_scroll).pack(side="right")
+        self.output_text = scrolledtext.ScrolledText(logs, height=7, wrap="word", state="disabled", font=("Consolas", 10))
+        self.output_text.pack(fill="both", expand=True, pady=(6, 0))
+        self.output_text.tag_configure("error", foreground="#b02020")
+        self.output_text.tag_configure("success", foreground="#16733b")
+        root.after(100, self.process_queue)
 
-            for option, option_type, description in options:
-                if option_type == "bool":
-                    self.options[option] = tk.BooleanVar()
-                    widget = ttk.Checkbutton(frame, text=f"{option} ({description})", variable=self.options[option])
-                    widget.grid(row=row, column=0, columnspan=3, sticky="w", padx=5, pady=2)
-                elif option_type in ["str", "int", "path"]:
-                    self.options[option] = tk.StringVar()
-                    label = ttk.Label(frame, text=f"{option} ({description})")
-                    label.grid(row=row, column=0, columnspan=3, sticky="w", padx=5, pady=(5, 0))
-                    row += 1
-                    if option == "--windows-console-mode":
-                        combobox = ttk.Combobox(frame, textvariable=self.options[option], values=["disable", "attach", "force"])
-                        combobox.grid(row=row, column=0, columnspan=2, padx=5, pady=(0, 5), sticky="ew")
-                        combobox.set("disable")
-                    else:
-                        entry = ttk.Entry(frame, textvariable=self.options[option])
-                        entry.grid(row=row, column=0, columnspan=2, padx=5, pady=(0, 5), sticky="ew")
-                    if option_type == "path":
-                        browse_button = ttk.Button(frame, text="Browse", command=lambda opt=option: self.browse_option(opt))
-                        browse_button.grid(row=row, column=2, padx=5, pady=(0, 5))
-                row += 1
+    def create_menu(self):
+        menu = tk.Menu(self.root)
+        self.root.configure(menu=menu)
+        file_menu = tk.Menu(menu, tearoff=False)
+        menu.add_cascade(label="File", menu=file_menu)
+        file_menu.add_command(label="Save Settings…", command=self.save_settings)
+        file_menu.add_command(label="Load Settings…", command=self.load_settings)
+        file_menu.add_command(label="Reset to Defaults", command=self.reset_defaults)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.close)
+        help_menu = tk.Menu(menu, tearoff=False)
+        menu.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="Nuitka Documentation", command=lambda: webbrowser.open("https://nuitka.net/user-documentation/user-manual.html"))
+        help_menu.add_command(label="About", command=lambda: messagebox.showinfo("About", "Py Nuitka GUI v" + VERSION + "\nSupported OS: Windows 10 / 11\nCreated by non-npc\nGPL licensed", parent=self.root))
 
-        # Update scrollregion after adding all widgets
-        self.scrollable_frame.update_scrollregion()
+    def path_row(self, frame, row, label, key, variable, callback):
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
+        entry = ttk.Entry(frame, textvariable=variable)
+        entry.grid(row=row, column=1, sticky="ew", pady=3)
+        ttk.Button(frame, text="Browse…", command=callback).grid(row=row, column=2, padx=(8, 0))
+        error = ttk.Label(frame, foreground="#ad2020", wraplength=500)
+        error.grid(row=row + 1, column=1, sticky="w")
+        error.grid_remove()
+        self.widgets[key], self.errors[key] = entry, error
 
-    def center_window(self):
-        # Set the window size
-        window_width = 600
-        window_height = 600
-
-        # Get the screen dimensions
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
-
-        # Find the center point
-        center_x = int(screen_width / 2 - window_width / 2)
-        center_y = int(screen_height / 2 - window_height / 2)
-
-        # Set the position of the window to the center of the screen
-        self.root.geometry(f'{window_width}x{window_height}+{center_x}+{center_y}')
+    def toggle_advanced(self):
+        for widget in self.advanced_rows:
+            widget.grid() if self.advanced.get() else widget.grid_remove()
 
     def browse_file(self):
-        file_path = filedialog.askopenfilename(filetypes=[("Python Files", "*.py")])
-        if file_path:
-            normalized_path = os.path.normpath(file_path)
-            self.file_path_entry.delete(0, tk.END)
-            self.file_path_entry.insert(0, normalized_path)
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("Python source", "*.py")])
+        if path:
+            self.file_path.set(os.path.normpath(path))
 
-    def browse_output_dir(self):
-        output_dir = filedialog.askdirectory()
-        if output_dir:
-            normalized_path = os.path.normpath(output_dir)
-            self.output_dir_entry.delete(0, tk.END)
-            self.output_dir_entry.insert(0, normalized_path)
+    def browse_output(self):
+        path = filedialog.askdirectory(parent=self.root, mustexist=False)
+        if path:
+            self.output_dir.set(os.path.normpath(path))
 
-    def browse_option(self, opt):
-        file_path = filedialog.askopenfilename()
-        if file_path:
-            normalized_path = os.path.normpath(file_path)
-            self.options[opt].set(normalized_path)
+    def browse_icon(self):
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("Windows icon", "*.ico")])
+        if path:
+            self.options["--windows-icon-from-ico"].set(os.path.normpath(path))
 
-    def confirm_compilation(self):
-        file_path = os.path.abspath(os.path.normpath(self.file_path_entry.get().strip()))
-        output_dir = os.path.abspath(os.path.normpath(self.output_dir_entry.get().strip()))
+    def settings(self):
+        return {"schema_version": 2, "app_version": VERSION, "file_path": self.file_path.get(),
+                "output_dir": self.output_dir.get(), "build_mode": self.build_mode.get(),
+                "options": {flag: var.get() for flag, var in self.options.items()}}
 
-        if not os.path.isfile(file_path):
-            messagebox.showerror("Error", "Invalid Python file path.")
-            return
+    def apply_settings(self, settings):
+        self.file_path.set(settings["file_path"])
+        self.output_dir.set(settings["output_dir"])
+        self.build_mode.set(settings["build_mode"])
+        for flag, value in settings["options"].items():
+            self.options[flag].set(value)
+        for error in self.errors.values():
+            error.configure(text="")
+            error.grid_remove()
 
-        if not os.path.isdir(output_dir):
-            messagebox.showerror("Error", "Invalid output directory.")
-            return
+    def save_settings(self):
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".json", initialfile="project-settings.json", filetypes=[("JSON", "*.json")])
+        if path:
+            try:
+                data = self.settings()
+                normalize_settings(data)
+                Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+                self.status.set("Settings saved")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Cannot save settings", str(exc), parent=self.root)
 
-        command = [sys.executable, "-m", "nuitka"]
+    def load_settings(self):
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON", "*.json")])
+        if path:
+            try:
+                settings = normalize_settings(json.loads(Path(path).read_text(encoding="utf-8-sig")))
+                self.apply_settings(settings)
+                self.status.set("Settings loaded")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Cannot load settings", str(exc), parent=self.root)
 
-        for opt, var in self.options.items():
-            if isinstance(var, tk.BooleanVar) and var.get():
-                command.append(opt)
-            elif isinstance(var, tk.StringVar) and var.get():
-                value = os.path.abspath(os.path.normpath(var.get().strip())) if opt.endswith(("-from-ico", "-dir")) else var.get()
-                command.append(f"{opt}={value}")
+    def reset_defaults(self):
+        self.apply_settings(normalize_settings({"build_mode": "Standalone"}))
+        self.status.set("Defaults restored")
 
-        command.append(f"--output-dir={output_dir}")
-        command.append(file_path)
-
-        command_str = ' '.join(command)
-        self.command_str = command_str
-        
-        confirm = messagebox.askokcancel("Confirm Compilation", 
-                                         f"Do you want to execute the following command?\n\n{command_str}\n\n"
-                                         "Click OK to proceed or Cancel to abort.")
-        
-        if confirm:
-            self.start_compilation(command)
-        else:
-            self.output_text.config(state=tk.NORMAL)
-            self.output_text.insert(tk.END, "Compilation cancelled by user.\n")
-            self.output_text.config(state=tk.DISABLED)
+    def validated_command(self):
+        for label in self.errors.values():
+            label.configure(text="")
+            label.grid_remove()
+        try:
+            return build_command(self.settings())
+        except ValidationError as exc:
+            self.errors[exc.field].configure(text=str(exc))
+            self.errors[exc.field].grid()
+            if exc.field.startswith("--"):
+                self.advanced.set(True)
+                self.toggle_advanced()
+                self.option_frame.canvas.update_idletasks()
+                widget = self.widgets[exc.field]
+                group = widget.master
+                height = max(1, self.option_frame.scrollable_frame.winfo_height())
+                self.option_frame.canvas.yview_moveto(group.winfo_y() / height)
+            self.widgets[exc.field].focus_set()
+            self.status.set(str(exc))
+            return None
 
     def display_commands(self):
-        file_path = os.path.abspath(os.path.normpath(self.file_path_entry.get().strip()))
-        output_dir = os.path.abspath(os.path.normpath(self.output_dir_entry.get().strip()))
-
-        if not os.path.isfile(file_path):
-            messagebox.showerror("Error", "Invalid Python file path.")
+        result = self.validated_command()
+        if result is None:
             return
-
-        if not os.path.isdir(output_dir):
-            messagebox.showerror("Error", "Invalid output directory.")
-            return
-
-        command = [sys.executable, "-m", "nuitka"]
-
-        for opt, var in self.options.items():
-            if isinstance(var, tk.BooleanVar) and var.get():
-                command.append(opt)
-            elif isinstance(var, tk.StringVar) and var.get():
-                value = os.path.abspath(os.path.normpath(var.get().strip())) if opt.endswith(("-from-ico", "-dir")) else var.get()
-                command.append(f"{opt}={value}")
-
-        command.append(f"--output-dir={output_dir}")
-        command.append(file_path)
-
-        command_str = ' '.join(command)
-        if not command_str:
-            messagebox.showinfo("Info", "No command string available.")
-            return
-        
+        command, _ = result
         popup = tk.Toplevel(self.root)
-        popup.title("Command String")
-        popup.geometry("500x200")
-        
-        text_box = scrolledtext.ScrolledText(popup, wrap=tk.WORD, height=5)
-        text_box.pack(expand=True, fill='both', padx=10, pady=10)
-        text_box.insert(tk.END, command_str)
-        text_box.config(state=tk.NORMAL)
-        
-        def copy_to_clipboard():
-            self.root.clipboard_clear()
-            self.root.clipboard_append(command_str)
-            self.root.update()  # now it stays on the clipboard after the window is closed
-            messagebox.showinfo("Copied", "Command string copied to clipboard.")
-        
-        copy_button = ttk.Button(popup, text="Copy to Clipboard", command=copy_to_clipboard)
-        copy_button.pack(pady=10)
-        
-    def start_compilation(self, command):
-        self.compile_button.config(state=tk.DISABLED, text="Compiling please wait...")
-        self.clear_output()
-        self.reset_compilation_state()
-        threading.Thread(target=self.compile, args=(command,), daemon=True).start()
-        self.root.after(100, self.process_queue)  # Start processing the queue immediately
+        popup.title("Command preview")
+        popup.geometry("740x280")
+        ttk.Label(popup, text="Shell: cmd.exe" if os.name == "nt" else "Shell: POSIX shell").pack(anchor="w", padx=10, pady=5)
+        text = scrolledtext.ScrolledText(popup, wrap="word", height=7)
+        text.pack(fill="both", expand=True, padx=10)
+        rendered = format_command(command)
+        text.insert("1.0", rendered)
+        text.configure(state="disabled")
+        ttk.Button(popup, text="Copy Command", command=lambda: self.copy_text(rendered)).pack(pady=10)
 
-    def clear_output(self):
-        self.output_text.config(state=tk.NORMAL)
-        self.output_text.delete(1.0, tk.END)
-        self.output_text.config(state=tk.DISABLED)
+    def confirm_compilation(self):
+        if self.running:
+            return
+        result = self.validated_command()
+        if result is None:
+            return
+        command, output = result
+        if messagebox.askokcancel("Compile", "Execute this command?\n\n" + format_command(command) + "\n\nOutput: " + str(output), parent=self.root):
+            self.start_compilation(command, output)
 
-    def reset_compilation_state(self):
-        self.progress_var.set(0)
-        self.total_steps = 20
-        self.current_step = 0
-        self.compilation_finished = False
-        
-    def compile(self, command):
-        # Clear the queue before starting a new compilation
-        while not self.queue.empty():
-            try:
-                self.queue.get_nowait()
-            except queue.Empty:
-                break
-        
-        self.queue.put(f"Executing command: {' '.join(command)}\n\n")
+    def start_compilation(self, command, output):
+        self.running = True
+        self.cancel_event.clear()
+        self.started = time.monotonic()
+        self.elapsed.set("Elapsed: 00:00")
+        self.completed_output = None
+        self.compile_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.open_button.configure(state="disabled")
+        self.output_text.configure(state="normal")
+        self.output_text.delete("1.0", "end")
+        self.output_text.configure(state="disabled")
+        self.progress.configure(mode="indeterminate", value=0)
+        self.progress.start(15)
+        self.status.set("Starting compiler…")
+        threading.Thread(target=self.compile, args=(command, output), daemon=True).start()
 
+    def compile(self, command, output):
+        """Worker owns the process; all Tk operations happen in process_queue."""
+        process = None
+        finished = threading.Event()
+        result, code = "failed", None
+        self.queue.put(("log", "Executing: " + format_command(command) + "\n\n"))
         try:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, universal_newlines=True)
-            
-            for line in process.stdout:
-                self.queue.put(line)
-                self.update_progress(line)
-            
-            process.wait()
-            
-            if process.returncode == 0:
-                self.queue.put("Compilation successful.\n")
-                self.update_progress("Compilation successful.")
-            else:
-                self.queue.put("Compilation failed.\n")
-                self.update_progress("Compilation failed.")
-        except FileNotFoundError:
-            self.queue.put("Error: Python or Nuitka not found. Please ensure they are installed and in your system PATH.\n")
-        
-        self.queue.put(None)  # Signal that compilation is complete
+            output.mkdir(parents=True, exist_ok=True)
+            kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                       env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}, **kwargs)
 
-    def update_progress(self, line):
-        if self.nuitka_pattern.search(line):
-            self.current_step += 1
-            progress = min(self.current_step, self.total_steps)
-            self.progress_var.set((progress / self.total_steps) * 100)
-        elif 'Compilation successful.' in line:
-            self.progress_var.set(100)
-            self.compilation_finished = True
-        
-        # Update the progress bar
-        self.root.update_idletasks()
+            def watch_cancel():
+                while not finished.wait(0.1):
+                    if self.cancel_event.is_set():
+                        try:
+                            if os.name == "nt":
+                                stopped = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=15,
+                                                         creationflags=subprocess.CREATE_NO_WINDOW)
+                                if stopped.returncode and process.poll() is None:
+                                    process.kill()
+                            else:
+                                os.killpg(process.pid, signal.SIGKILL)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self.queue.put(("log", "Cancellation warning: " + str(exc) + "\n"))
+                            if process.poll() is None:
+                                process.kill()
+                        return
+
+            watcher = threading.Thread(target=watch_cancel, daemon=True)
+            watcher.start()
+            for line in process.stdout:
+                self.queue.put(("log", line))
+            code = process.wait()
+            result = "cancelled" if self.cancel_event.is_set() else "successful" if code == 0 else "failed"
+        except Exception as exc:
+            self.queue.put(("log", "Error: " + str(exc) + "\n"))
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+        finally:
+            finished.set()
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+            self.queue.put(("done", (result, code, output)))
+
+    def cancel(self):
+        if self.running:
+            self.cancel_event.set()
+            self.cancel_button.configure(state="disabled")
+            self.status.set("Cancelling build…")
+
+    def append_log(self, text):
+        lower = text.lower()
+        tag = "error" if any(word in lower for word in ("error", "failed", "traceback")) else "success" if "successful" in lower else ""
+        self.output_text.configure(state="normal")
+        self.output_text.insert("end", text, tag)
+        if self.auto_scroll.get():
+            self.output_text.see("end")
+        self.output_text.configure(state="disabled")
+        if self.running and not self.cancel_event.is_set() and text.startswith("Nuitka"):
+            self.status.set(text.strip()[:140])
 
     def process_queue(self):
-        try:
-            while True:
-                message = self.queue.get_nowait()
-                if message is None:  # Compilation is complete
-                    self.compile_button.config(state=tk.NORMAL, text="Compile")
-                    break
-                self.output_text.config(state=tk.NORMAL)
-                self.output_text.insert(tk.END, message)
-                self.output_text.see(tk.END)
-                self.output_text.config(state=tk.DISABLED)
-                self.output_text.update_idletasks()
-        except queue.Empty:
-            pass
-        finally:
-            self.root.after(100, self.process_queue)  # Always schedule the next call
+        # Bound each batch so large compiler logs cannot starve Tk's event loop.
+        for _ in range(200):
+            try:
+                kind, payload = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self.append_log(payload)
+            else:
+                result, code, output = payload
+                self.running = False
+                self.progress.stop()
+                self.progress.configure(mode="determinate", value=100 if result == "successful" else 0)
+                self.compile_button.configure(state="normal")
+                self.cancel_button.configure(state="disabled")
+                self.status.set("Compilation " + result + (" (exit code " + str(code) + ")" if result == "failed" and code is not None else ""))
+                self.append_log("\n" + self.status.get() + ".\n")
+                if result == "successful":
+                    self.completed_output = output
+                    self.open_button.configure(state="normal")
+                if self.closing:
+                    self.root.destroy()
+                    return
+        if self.running:
+            seconds = int(time.monotonic() - self.started)
+            self.elapsed.set(f"Elapsed: {seconds // 60:02d}:{seconds % 60:02d}")
+        self.root.after(100, self.process_queue)
+
+    def copy_text(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def copy_log(self):
+        self.copy_text(self.output_text.get("1.0", "end-1c"))
+
+    def save_log(self):
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".log", filetypes=[("Log", "*.log"), ("Text", "*.txt")])
+        if path:
+            try:
+                Path(path).write_text(self.output_text.get("1.0", "end-1c"), encoding="utf-8")
+            except OSError as exc:
+                messagebox.showerror("Cannot save log", str(exc), parent=self.root)
+
+    def open_output(self):
+        if self.completed_output:
+            try:
+                os.startfile(str(self.completed_output))
+            except OSError as exc:
+                messagebox.showerror("Cannot open output folder", str(exc), parent=self.root)
+
+    def close(self):
+        if self.running:
+            if not messagebox.askyesno("Build running", "Cancel the build and close the application?", parent=self.root):
+                return
+            self.closing = True
+            self.cancel()
+        else:
+            self.root.destroy()
+
 
 if __name__ == "__main__":
     root = tk.Tk()

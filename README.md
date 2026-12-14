@@ -1,89 +1,81 @@
 # Py Nuitka GUI
 
-Create exe files from py files easily with Py Nuitka GUI!
+![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-blue) ![Windows 10](https://img.shields.io/badge/Windows-10-0078D6) ![Windows 11](https://img.shields.io/badge/Windows-11-0078D6)
 
-![Py Nuitka GUI Screenshot](screenshot.png)
-
-Py Nuitka GUI is a graphical user interface for the Nuitka Python compiler. It provides an easy-to-use interface for compiling Python scripts using Nuitka, with various compilation options available.
-
-Nuitka is an advanced Python compiler that transforms Python scripts into highly optimized, standalone executable files. It compiles Python code to C, allowing it to leverage the performance benefits of native C code execution while maintaining full compatibility with existing Python libraries and features. Nuitka excels in creating efficient and fast executables that can be distributed across various platforms without requiring a separate Python runtime environment.
-
-Our application, 'Py Nuitka GUI,' is designed to make this powerful compiler accessible to users of all skill levels. With its intuitive graphical interface, 'Py Nuitka GUI' simplifies the process of configuring compilation options and generating executables. Users can easily select their Python scripts, specify output directories, and adjust numerous compilation settings through a straightforward and user-friendly interface. The application also provides real-time feedback on the compilation progress, ensuring a smooth and efficient workflow. By combining the robustness of Nuitka with the ease of use provided by 'Py Nuitka GUI,' users can effortlessly create high-performance, standalone executables, making it the ideal tool for both novice and experienced developers.
-
-## Features
-
-- Select Python (.py) files for compilation
-- Choose output directory for compiled files
-- Set various compilation options
-- Compilation progress display
-- Save and load compilation settings
-- User-friendly interface for Nuitka command-line options
+Configure Nuitka builds and compile Python scripts from a desktop interface.
 
 ## Requirements
 
-- Python 3.6+
-- Tkinter (usually comes pre-installed with Python)
-- Nuitka compiler https://nuitka.net/
-- Windows 10/11
+- Supported operating systems: Windows 10 and Windows 11.
+- Python 3.10 or newer with Tkinter. Use a Python version supported by your installed Nuitka release.
+- Nuitka and its required native compiler/toolchain. Nuitka may require additional downloads for your project.
 
-For a complete list of dependencies, see `requirements.txt`.
+## Installation and launch
 
-## Installation
-
-1. Clone this repository:
+1. Install Python with Tcl/Tk support and make Python available through `py` or `python`.
+2. Install dependencies in the Python environment you will use:
+   ```powershell
+   py -3 -m pip install -r requirements.txt
    ```
-   git clone https://github.com/non-npc/py-nuitka-gui.git
-   ```
+If the `py` launcher is unavailable, use `python -m pip install -r requirements.txt` instead.
 
-2. Navigate to the project directory:
-   ```
-   cd py-nuitka-gui
-   ```
+3. Double-click **run.bat** to launch the GUI. It works from another working directory, uses the Windows `py` launcher, falling back to `python` on PATH. It does not install dependencies automatically. Launch errors remain visible in its console.
 
-3. Install the required dependencies:
-   ```
-   pip install -r requirements.txt
-   ```
+You can also run `python py_nuitka_gui.py` from the project folder. The GUI invokes Nuitka with the same Python interpreter used to launch it.
 
-## Usage
+## Building a project
 
-Run the windows application executable (https://github.com/non-npc/Py-Nuitka-GUI/releases/tag/v0.1)
+1. Choose an existing `.py` source file.
+2. Choose an output folder, or leave it blank to use `output` beside the source. New output folders are created when the build starts.
+3. Choose a build mode:
 
-OR
+   | Mode | Result |
+   | --- | --- |
+   | Accelerated | Executable that still depends on the Python environment |
+   | Standalone | Distributable folder containing the executable and dependencies |
+   | Onefile | A single executable bundling the application |
+   | Module | A Python extension module |
 
-Run the application using Python:
+4. Tkinter support is detected automatically from imports in the source and reachable local modules, including package initializers and relative imports. The Tkinter Nuitka plugin is enabled when detected; no checkbox is needed. Known Tkinter wrappers (`customtkinter`, `ttkbootstrap`, and `turtle`) are recognized too. Detection does not execute your code or inspect arbitrary installed dependency internals; dynamic imports may need the plugin added to a copied command. Expand **Show advanced options** for compiler jobs, optimization, Windows console behavior, icons, and diagnostic settings. Blank optional fields use Nuitka defaults.
+5. Use **Preview Command** to inspect and copy the command. On Windows the preview targets **cmd.exe**; actual builds use a subprocess argument list.
+6. Click **Compile** and review the confirmation. The activity bar shows that the compiler is running; it does not estimate a percentage. The status line shows compiler messages and elapsed time.
+7. Use **Cancel** to terminate the running build and its compiler processes. Closing during a build offers cancellation and waits for cleanup. Cancelled or failed builds may leave partial output.
+8. After a successful build, use **Open Output Folder**. The output folder belongs to the build that completed, even if you subsequently edit the form.
 
-```
-python py_nuitka_gui.py
-```
+The options and log panels have a draggable divider. Options support mouse-wheel scrolling. The log includes error highlighting, **Copy Log**, **Save Log**, and an **Auto-scroll** toggle. Settings can be edited while a build runs; those edits apply to the next build.
 
-1. Select a Python file to compile using the "Browse" button.
-2. Choose an output directory for the compiled files.
-3. Set the desired options using the checkboxes and input fields.
-4. Click "Compile" to start the compilation process.
-5. The progress bar will show the compilation progress, and the output will be displayed in the "Compiler Output" section.
-6. Depending on the size and number of module dependencies in you project, you may see "Nuitka: Starting Python compilation with Nuitka '2.4.5'..." for several minutes as it builds the dependencies.
+**Run after compilation** keeps the build session active until the launched application exits. Module builds cannot use it. **Run in debugger** requires Run after compilation.
 
-## Notes
+## Settings
 
-Some options may have additional dependencies that must be installed by Noitka before use.
-In this case, in the Compiler output you would see that Noitka is asking to install for example 'dependencywalker', when this happens click the "Display Commands" button in Py Noitka GUI and run that in your console. 
-Then you will see the option to install the modules that Noitka is requesting to install. Click (Y) and once the installation is done, you should be able to use Py Noitka GUI without any issues.
+Use **File → Save Settings** or **Load Settings** for JSON project profiles. Version 0.2.0 writes schema version 2 and can load version 0.1 profiles, including conversion of legacy mode checkboxes and static-library settings. Invalid settings are rejected before changing the form. Missing options reset to defaults; unknown options are ignored. Invalid combinations of legacy module and executable modes are rejected.
 
-## Saving and Loading Settings
+**File → Reset to Defaults** clears paths and options and selects Standalone mode. Missing paths in a loaded profile are validated when previewing or compiling.
 
-- To save your current settings, go to File -> Save Settings. The default filename is 'project-settings.json'.
-- To load previously saved settings, go to File -> Load Settings. The dialog will look for 'project-settings.json' by default.
+## Troubleshooting
 
-## Contributing
+- Missing Nuitka: install requirements using the interpreter selected by the launcher.
+- A native compiler or dependency download is required: copy the preview command and run it in cmd.exe to complete interactive setup, then retry. The GUI supplies no interactive stdin to compiler processes.
+- Invalid fields: see the inline error; the GUI focuses the affected field and reveals advanced options when needed.
+- Compiler failures: save the log and check the exit code in the status line. Option availability depends on the Nuitka version and toolchain.
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+See the [Nuitka user manual](https://nuitka.net/user-documentation/user-manual.html) for packaging dependencies, compiler setup, signing, and option details.
 
-## License
+## Changes in 0.2.0
 
-This project is licensed under GPL license - see the [LICENSE](LICENSE) file for details.
+- Version and Windows support badges beneath the README title.
+- Compact 600×650 default window with no in-app heading or badges, resizable options/log panels, persistent project controls, and collapsed advanced settings.
+- Single build-mode selector, constrained choices, inline validation, and automatic Tkinter plugin selection.
+- Thread-safe build feedback, elapsed time, cancellation, and close-time cleanup.
+- Shared command generation and shell-formatted preview.
+- Copyable/exportable logs and an output-folder shortcut.
+- Validated settings loading, legacy profile migration, and reset defaults.
+- Double-click Windows launcher (`run.bat`).
 
-## Acknowledgments
+## Development
 
-- [Nuitka](https://nuitka.net/) - The Python compiler used in this project
-- [Tkinter](https://docs.python.org/3/library/tkinter.html) - The standard GUI library for Python
+Run focused checks with `python -m unittest discover -s tests -v`. These include Tk widget checks and require a working Tk installation/display. No test invokes Nuitka or compiles a project.
+
+## License and acknowledgments
+
+GPL licensed; see [LICENSE](LICENSE). Created by non-npc. Built with [Nuitka](https://nuitka.net/) and Python's Tkinter.

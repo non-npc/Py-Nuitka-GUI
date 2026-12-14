@@ -1,1 +1,1 @@
-nuitka==1.5.4
+nuitka>=2.8
