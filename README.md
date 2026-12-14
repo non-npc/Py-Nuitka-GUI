@@ -4,6 +4,10 @@
 
 Configure Nuitka builds and compile Python scripts from a desktop interface.
 
+![Py Nuitka GUI screenshot (v0.1)](screenshot.png)
+
+*Screenshot of v0.1; v0.2 includes the improvements described below.*
+
 ## Requirements
 
 - Supported operating systems: Windows 10 and Windows 11.
